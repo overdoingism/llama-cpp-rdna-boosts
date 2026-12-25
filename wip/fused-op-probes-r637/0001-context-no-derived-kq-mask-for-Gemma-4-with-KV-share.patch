@@ -1,0 +1,44 @@
+From 3c9212a5cb7d88164b9fd913e18f2ed8584a0b5a Mon Sep 17 00:00:00 2001
+From: overdoingism <overdoingism@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 02:03:58 +0800
+Subject: [PATCH 1/2] context: no derived kq mask for Gemma 4 with KV-shared
+ layers
+
+llm_graph_input_gemma4_prune::set_input (upstream #32342) reads the packed kq mask on the host to pick the rows of the outputs.
+With the derived mask the packed one has no consumer in the graph and is never allocated, so the read asserts at gemma4.cpp:654
+when a ubatch of more than 8 tokens carries an output: test-llama-archs -a gemma4, llama-bench on a Gemma 4 E2B, or a server
+with --ctx-checkpoints 0.  Turn the derived mask off for these models, as it already is for multi-stream contexts.
+
+TODO #498, option (c).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/llama-context.cpp | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 92af509b03..fd181e345b 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1758,8 +1758,16 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
+         // Derived is dead in that configuration anyway, so skipping the probe loses nothing.
+         const bool multi_stream = n_seqs > 1 && (!cparams.kv_unified ||
+                 model.arch == LLM_ARCH_DEEPSEEK4 || model.arch == LLM_ARCH_DEEPSEEK41);
+-
+-        if (multi_stream) {
++        // Gemma 4 with KV-shared layers prunes the token rows before its first KV-shared layer and reads the packed
++        // mask on the host to do it (llm_graph_input_gemma4_prune, upstream #32342).  With the derived form the packed
++        // mask has no consumer in the graph and is never allocated, so that read asserts.  Keep the packed mask there.
++        const bool host_reads_mask = model.arch == LLM_ARCH_GEMMA4 &&
++                model.hparams.n_layer_kv_from_start > 0 && (uint32_t) model.hparams.n_layer_kv_from_start < model.hparams.n_layer();
++
++        if (host_reads_mask) {
++            LLAMA_LOG_INFO("%s: derived kq mask disabled (Gemma 4 reads the packed mask on the host to prune KV-shared layers)\n", func);
++            cparams.kq_mask_derived = false;
++        } else if (multi_stream) {
+             LLAMA_LOG_INFO("%s: derived kq mask disabled (multi-stream KV cache)\n", func);
+             cparams.kq_mask_derived = false;
+         } else {
+-- 
+2.43.0
+
